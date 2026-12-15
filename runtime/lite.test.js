@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { HOOKS, LITE_TOOLS, createLiteEngine, toHappyCookie, toPlaywrightCookie } from './lite.js';
+import { HOOKS, LITE_TOOLS, createLiteEngine, installSandboxFrames, toHappyCookie, toPlaywrightCookie } from './lite.js';
 import { meterMock, paperCookies, parseFileId } from './paper.js';
 
 const SCRATCH = 'paper-remote-mcp scratch (ASH-259)';
@@ -107,6 +107,48 @@ test('meterMock mocks the meter endpoints and passes other requests through', as
     else g.window = saved.window;
     if (saved.XMLHttpRequest === undefined) delete g.XMLHttpRequest;
     else g.XMLHttpRequest = saved.XMLHttpRequest;
+  }
+});
+
+test("iframes run Paper's sandbox script in their own realm (component instances render)", async () => {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
+  GlobalRegistrator.register({ url: 'https://app.paper.design/', settings: { enableJavaScriptEvaluation: false } });
+  const fetched = /** @type {string[]} */ ([]);
+  globalThis.fetch = /** @type {any} */ (
+    async (/** @type {string} */ url) => {
+      fetched.push(url);
+      // Like Paper's realm: redefines a global intrinsic, then publishes $sandboxRealm.
+      return new Response(
+        'Object.defineProperty(globalThis, "Date", { value: null }); ' +
+          'globalThis.$sandboxRealm = { callFn: (code, fn, args) => ({ ok: true, value: fn + args }) };',
+      );
+    }
+  );
+  try {
+    installSandboxFrames();
+    // Paper's loader (component-props chunk): iframe → script in its document → load → read $sandboxRealm.
+    const load = async (/** @type {string} */ src) => {
+      const frame = document.createElement('iframe');
+      document.body.append(frame);
+      const w = /** @type {any} */ (frame.contentWindow);
+      const s = w.document.createElement('script');
+      s.src = src;
+      w.addEventListener('error', () => {});
+      const event = await new Promise((resolve) => {
+        s.addEventListener('load', () => resolve('load'));
+        s.addEventListener('error', () => resolve('error'));
+        w.document.head.append(s);
+      });
+      return { event, realm: Reflect.get(w, '$sandboxRealm') };
+    };
+    const ok = await load('https://app.paper.design/assets/sandbox-realm-x.js');
+    assert.equal(ok.event, 'load');
+    assert.equal(ok.realm.callFn('', 'f', '[1]').value, 'f[1]');
+    assert.equal(typeof Date.now(), 'number', "the realm's changes stay in its own context");
+    assert.equal((await load('https://evil.example/realm.js')).event, 'error');
+    assert.deepEqual(fetched, ['https://app.paper.design/assets/sandbox-realm-x.js'], 'other origins never fetched');
+  } finally {
+    await GlobalRegistrator.unregister();
   }
 });
 

@@ -6,6 +6,7 @@
 // and makes close()/reload a process exit. Parent and child talk over IPC.
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { engineError, meterMock, paperCookies, parseFileId, webmcpStub } from './paper.js';
 
 const APP = 'https://app.paper.design';
@@ -58,6 +59,16 @@ export const LITE_TOOLS = new Set([
   'get_tokens',
   'create_tokens',
   'set_tokens',
+  // live 2026-12-16 (ASH-1155, Paper's components release): same text as the browser engine for every read, and the
+  // writes read back the same on both. Instances render through the sandbox realm (installSandboxFrames).
+  'get_jsx_component',
+  'export_jsx_component',
+  'export_jsx',
+  'set_component_link',
+  'write_jsx', // incl. plain elements with text and absolute children (same JSX and screenshot as the browser's)
+  'write_jsx_component',
+  'update_props',
+  'reset_overrides',
 ]);
 
 // Playwright cookie <-> happy-dom ICookie. Playwright marks domain cookies with a leading dot; host-only cookies
@@ -449,6 +460,7 @@ function installStubs() {
   window.cancelAnimationFrame = (id) => clearTimeout(id);
   webmcpStub();
   meterMock();
+  installSandboxFrames();
   // happy-dom fires a skipped stylesheet's load event synchronously inside appendChild, before Vite's preload helper
   // attaches its listener, so `import()` of any chunk with CSS deps (MCPHandlers) would hang. Browsers fire it async.
   const dispatch = HTMLLinkElement.prototype.dispatchEvent;
@@ -469,6 +481,51 @@ function installStubs() {
       return index ?? 0;
     }
   };
+}
+
+// Paper evaluates component code (rendering instances, write_jsx) in a sandbox realm: a hidden iframe whose script
+// sets `$sandboxRealm` (SES lockdown + Compartment). happy-dom loads no iframe pages with JS evaluation off, so the
+// realm never came up and every instance read back empty. Give each iframe a fresh V8 context as its window and run
+// the script there, unmodified and only from Paper's origin. The context is a separate realm, like the iframe is:
+// lockdown freezes its intrinsics, not ours.
+export function installSandboxFrames() {
+  const frames = new WeakMap();
+  Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+    configurable: true,
+    get() {
+      if (!this.isConnected) return null;
+      let w = frames.get(this);
+      if (!w) frames.set(this, (w = sandboxWindow()));
+      return w;
+    },
+  });
+}
+
+/** The slice of an iframe window Paper's sandbox loader uses: document.createElement/head.append, listeners. */
+function sandboxWindow() {
+  const w = vm.createContext(vm.constants.DONT_CONTEXTIFY); // plain global: the realm redefines Date, Intl, …
+  const head = { append: (/** @type {HTMLScriptElement} */ s) => void runScript(w, s) };
+  Object.assign(w, {
+    document: { head, createElement: (/** @type {string} */ tag) => document.createElement(tag) },
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  return w;
+}
+
+/** @param {object} w @param {HTMLScriptElement} script */
+async function runScript(w, script) {
+  try {
+    const url = new URL(script.src);
+    if (url.origin !== APP) throw new Error(`refusing sandbox script from ${url.origin}`);
+    const res = await fetch(url.href);
+    if (!res.ok) throw new Error(`${res.status} loading ${url.href}`);
+    new vm.Script(await res.text(), { filename: url.href }).runInContext(w);
+    script.dispatchEvent(new Event('load'));
+  } catch (err) {
+    console.warn(`lite: sandbox script failed (${/** @type {any} */ (err)?.message ?? err})`);
+    script.dispatchEvent(new Event('error'));
+  }
 }
 
 if (process.argv[2] === '--lite-child') runChild();

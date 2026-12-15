@@ -160,6 +160,37 @@ await call('create_tokens', { fileId, tokens: [{ type: 'color', name: '--lite-ma
 await call('get_tokens', { fileId });
 await call('set_tokens', { fileId, tokens: [{ name: '--lite-matrix', delete: true }] });
 
+// Components (instances render through the sandbox realm: an empty expanded instance means it never loaded)
+const comp = (
+  await call('write_jsx_component', {
+    fileId,
+    jsx: "export default function MatrixCard({ title = 'Matrix card' }: { title?: string }) {\n  return <div style={{ padding: 12, backgroundColor: '#eef2ff' }}><p style={{ fontSize: 14 }}>{title}</p></div>;\n}",
+  })
+)?.content
+  ?.map((c) => c.text)
+  .join('\n')
+  .match(/paper:components\/(\w+)/)?.[1];
+const inst = find(
+  data(
+    await call('write_jsx', {
+      fileId,
+      targetNodeId: board,
+      mode: 'insert-children',
+      jsx: comp && `import MatrixCard from 'paper:components/${comp}';\n<MatrixCard title="Matrix instance" />`,
+    }),
+  ),
+  ['id'],
+);
+await call('update_props', { fileId, updates: [{ nodeIds: [inst], props: { title: 'Matrix instance (updated)' } }] });
+const expanded = await call('get_jsx', { fileId, nodeId: inst, expandInstances: true });
+if (expanded && !/Matrix instance \(updated\)/.test(JSON.stringify(expanded))) results.get_jsx.instanceRendered = false;
+await call('reset_overrides', { fileId, nodeIds: [inst] });
+await call('get_jsx_component', { fileId, componentId: comp });
+await call('export_jsx_component', { fileId, componentId: comp });
+await call('export_jsx', { fileId, nodeId: board });
+await call('set_component_link', { fileId, componentId: comp, link: { exportName: 'MatrixCard', filePath: 'MatrixCard.tsx' } });
+await call('set_component_link', { fileId, componentId: comp, link: null });
+
 // Comments (scratch file has none: these exercise the not-found paths)
 await call('list_comment_threads', { fileId });
 await call('list_comment_thread_authors', { fileId });
