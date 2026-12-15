@@ -7,7 +7,7 @@
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { engineError, meterMock, paperCookies, parseFileId, webmcpStub } from './paper.js';
+import { engineError, fastSyncCheck, meterMock, paperCookies, parseFileId, webmcpStub } from './paper.js';
 
 const APP = 'https://app.paper.design';
 const API = 'https://api.paper.design';
@@ -461,6 +461,7 @@ function installStubs() {
   window.cancelAnimationFrame = (id) => clearTimeout(id);
   webmcpStub();
   meterMock();
+  fastSyncCheck();
   installSandboxFrames();
   // happy-dom fires a skipped stylesheet's load event synchronously inside appendChild, before Vite's preload helper
   // attaches its listener, so `import()` of any chunk with CSS deps (MCPHandlers) would hang. Browsers fire it async.
