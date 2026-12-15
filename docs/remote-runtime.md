@@ -76,6 +76,22 @@ with HTTP 401 (`auth`: Paper session missing or expired), 429 (`limit`), 400, 50
   Routing: tools in `LITE_TOOLS` run on the lite engine; anything else, or a lite failure that is not a tool error,
   runs on the browser engine. A tool naming a `fileId` opens that file first (as `ensureFile` does today).
 
+## Per-call latency
+
+Paper's tool wrapper pings the file's sync socket before every tool call and waits for the pong: one round trip to
+Paper's sync machine (50–280 ms measured, depending on the network), while the tool itself takes about 1 ms. The
+ping is there for a reason. Paper's edit queue is fire-and-forget, so a write sent into a silently dead socket is
+lost. Both engines install `fastSyncCheck` (`runtime/paper.js`) to keep that guarantee without the wait:
+
+- Any frame from the server proves the socket alive. When one arrived in the last 1.5 s, the call skips the ping.
+  Paper's own editor sends a person's edits on proof up to its 15 s ping interval old.
+- While an agent is active (a call in the last 60 s), a background ping every 500 ms keeps that proof fresh. Frames
+  arrive in order, so each pong also confirms every edit sent before its ping.
+- A socket that stops answering goes stale within 1.5 s, and calls fall back to Paper's own wait.
+
+Measured on lite (median, same network): reads 49 → 6 ms, writes 49 → 1 ms. The first call after a minute idle
+still pays one round trip.
+
 ## Worker ↔ container
 
 - `PaperAccount` Durable Object, addressed by Paper user id, owns one container (`instance_type` standard-1,

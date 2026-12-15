@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { HOOKS, LITE_TOOLS, createLiteEngine, installSandboxFrames, toHappyCookie, toPlaywrightCookie } from './lite.js';
-import { meterMock, paperCookies, parseFileId } from './paper.js';
+import { fastSyncCheck, meterMock, paperCookies, parseFileId } from './paper.js';
 
 const SCRATCH = 'paper-remote-mcp scratch (ASH-259)';
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
@@ -153,6 +153,54 @@ test("iframes run Paper's sandbox script in their own realm (component instances
     Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', /** @type {PropertyDescriptor} */ (contentWindow));
     globalThis.fetch = realFetch;
     await GlobalRegistrator.unregister();
+  }
+});
+
+test("fastSyncCheck skips Paper's per-call ping only while the socket has just heard from the server", async () => {
+  const g = /** @type {any} */ (globalThis);
+  const saved = { window: g.window, WebSocket: g.WebSocket, now: Date.now };
+  g.window = g;
+  g.WebSocket = class extends EventTarget {};
+  try {
+    fastSyncCheck();
+    const ws = new g.WebSocket();
+    let paperWaits = 0;
+    let pings = 0;
+    const socketState = { connected: true, isSynced: true, reloadRequired: false, sessionFailure: null, socket: ws };
+    Object.assign(socketState, { sendPing: () => pings++ });
+    const handlers = /** @type {any} */ ({
+      __internalEditorState: { socketState },
+      waitForSyncConnection: async () => void paperWaits++,
+      handleToolCall: async () => 'ok',
+    });
+    g.window.resolveMCPHandlers = Promise.resolve(handlers);
+    await g.window.resolveMCPHandlers;
+    await new Promise((r) => setImmediate(r));
+
+    await handlers.waitForSyncConnection();
+    assert.equal(paperWaits, 1, 'no frame heard yet: Paper pings');
+    ws.dispatchEvent(new Event('message'));
+    await handlers.waitForSyncConnection();
+    assert.equal(paperWaits, 1, 'fresh frame: no ping');
+    socketState.reloadRequired = true;
+    await handlers.waitForSyncConnection();
+    assert.equal(paperWaits, 2, 'socket needs a reload: Paper decides');
+    socketState.reloadRequired = false;
+    const t = Date.now();
+    Date.now = () => t + 5_000;
+    await handlers.waitForSyncConnection();
+    assert.equal(paperWaits, 3, 'stale frame: Paper pings');
+    Date.now = saved.now;
+
+    assert.equal(await handlers.handleToolCall('a', 'get_basic_info', {}, {}), 'ok');
+    await new Promise((r) => setTimeout(r, 650));
+    assert.ok(pings >= 1, 'keepalive pings while an agent is active');
+  } finally {
+    Date.now = saved.now;
+    g.WebSocket = saved.WebSocket;
+    delete g.resolveMCPHandlers;
+    delete g.__fastSyncCheck;
+    if (saved.window === undefined) delete g.window;
   }
 });
 

@@ -1,7 +1,7 @@
 // Browser engine: Paper's web editor in headless Chromium, its MCP handlers called in the page.
 // Same approach as src/editor/host.js (copied, not imported: the runtime ships as its own image).
 import { chromium } from 'playwright';
-import { CHROMIUM_ARGS, engineError, meterMock, paperCookies, parseFileId, webmcpStub } from './paper.js';
+import { CHROMIUM_ARGS, engineError, fastSyncCheck, meterMock, paperCookies, parseFileId, webmcpStub } from './paper.js';
 
 const APP = 'https://app.paper.design';
 const API = 'https://api.paper.design';
@@ -45,6 +45,7 @@ export async function createBrowserEngine({ session, log }) {
     if ((await whoAmI(context)).status === 401) throw engineError('auth', 'Paper session expired. Sign in again.');
     await context.addInitScript(webmcpStub);
     await context.addInitScript(meterMock);
+    await context.addInitScript(fastSyncCheck);
     log.warn('browser: /meter/balance is synthetic (mcpCap 10000), /meter/record-mcp is dropped');
     const page = await context.newPage();
     /** @type {string | null} */

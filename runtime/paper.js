@@ -234,3 +234,81 @@ export function meterMock() {
   };
   console.info('Meter mock installed: /meter/balance is synthetic (mcpCap 10000), /meter/record-mcp is dropped');
 }
+
+/**
+ * Paper's tool wrapper pings the file's sync socket before every tool call and waits for the pong (one round trip
+ * to Paper's sync machine, ~280 ms; the tool itself takes ~1 ms). The ping matters: Paper's edit queue is
+ * fire-and-forget, so a write sent into a silently dead socket is lost. Two changes keep that guarantee without the
+ * wait on every call:
+ * - Any frame from the server proves the socket alive. When one arrived within FRESH_MS, the call skips the ping.
+ *   (Paper's own editor sends a person's edits on proof up to its 15 s ping interval old.)
+ * - While an agent is active, a background ping every KEEPALIVE_MS keeps that proof fresh. Frames arrive in order, so
+ *   a pong also confirms every edit sent before its ping.
+ * A socket that stops answering goes stale within FRESH_MS and calls fall back to Paper's own wait.
+ * Self-contained: Playwright serialises it into the page; the lite engine runs it after registering happy-dom.
+ */
+export function fastSyncCheck() {
+  // ponytail: fixed knobs. Smaller FRESH_MS narrows the window a dying socket can swallow a write in; smaller
+  // KEEPALIVE_MS keeps proof fresh at higher RTTs (keep KEEPALIVE_MS + RTT < FRESH_MS); ACTIVE_MS bounds the pinging.
+  const FRESH_MS = 1500;
+  const KEEPALIVE_MS = 500;
+  const ACTIVE_MS = 60_000;
+  const w = /** @type {any} */ (window);
+  const g = /** @type {any} */ (globalThis);
+  if (w.__fastSyncCheck) return;
+  w.__fastSyncCheck = true;
+
+  /** When each socket last heard from the server. @type {WeakMap<object, number>} */
+  const heard = new WeakMap();
+  const Base = g.WebSocket;
+  class TrackedWebSocket extends Base {
+    /** @param {any[]} args */
+    constructor(...args) {
+      super(...args);
+      this.addEventListener('message', () => heard.set(this, Date.now()));
+    }
+  }
+  w.WebSocket = g.WebSocket = TrackedWebSocket;
+
+  let lastCallAt = 0;
+  /** @param {any} h Paper's MCP handlers */
+  const patch = (h) => {
+    if (!h || h.__fastSyncCheck) return;
+    h.__fastSyncCheck = true;
+    const socket = () => h.__internalEditorState?.socketState;
+    const wait = h.waitForSyncConnection;
+    h.waitForSyncConnection = () => {
+      const s = socket();
+      const fresh =
+        s?.connected &&
+        s.isSynced &&
+        !s.reloadRequired &&
+        !s.sessionFailure &&
+        s.socket &&
+        Date.now() - (heard.get(s.socket) ?? 0) < FRESH_MS;
+      return fresh ? Promise.resolve() : wait();
+    };
+    const handle = h.handleToolCall;
+    h.handleToolCall = (/** @type {any[]} */ ...args) => {
+      lastCallAt = Date.now();
+      return handle(...args);
+    };
+    const keepalive = /** @type {any} */ (
+      setInterval(() => {
+        if (Date.now() - lastCallAt < ACTIVE_MS) socket()?.sendPing?.();
+      }, KEEPALIVE_MS)
+    );
+    keepalive?.unref?.(); // Node (lite): never what keeps the engine alive
+  };
+  // Paper assigns window.resolveMCPHandlers (a promise of its handlers) once; patch the handlers when it resolves.
+  let handlers = w.resolveMCPHandlers;
+  Promise.resolve(handlers).then(patch, () => {});
+  Object.defineProperty(w, 'resolveMCPHandlers', {
+    configurable: true,
+    get: () => handlers,
+    set: (v) => {
+      handlers = v;
+      Promise.resolve(v).then(patch, () => {});
+    },
+  });
+}
