@@ -1,7 +1,7 @@
 // node --test runtime/lite.test.js
 // Live part (spends weekly MCP quota: list_resources, update_pages):
 //   PAPER_SESSION_FILE=/path/to/session.json (Playwright cookie array) node --test runtime/lite.test.js
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { HOOKS, LITE_TOOLS, createLiteEngine, installSandboxFrames, toHappyCookie, toPlaywrightCookie } from './lite.js';
@@ -156,51 +156,67 @@ test("iframes run Paper's sandbox script in their own realm (component instances
   }
 });
 
-test("fastSyncCheck skips Paper's per-call ping only while the socket has just heard from the server", async () => {
+test("fastSyncCheck skips Paper's per-call ping only right after a pong to our own ping", async () => {
   const g = /** @type {any} */ (globalThis);
-  const saved = { window: g.window, WebSocket: g.WebSocket, now: Date.now };
+  const hadWindow = 'window' in g;
   g.window = g;
-  g.WebSocket = class extends EventTarget {};
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000_000 });
   try {
     fastSyncCheck();
-    const ws = new g.WebSocket();
     let paperWaits = 0;
     let pings = 0;
-    const socketState = { connected: true, isSynced: true, reloadRequired: false, sessionFailure: null, socket: ws };
-    Object.assign(socketState, { sendPing: () => pings++ });
+    const socketState = /** @type {any} */ ({
+      connected: true,
+      isSynced: true,
+      reloadRequired: false,
+      sessionFailure: null,
+      socket: {},
+      sendPing: () => pings++,
+      handlePongReceived() {},
+    });
     const handlers = /** @type {any} */ ({
       __internalEditorState: { socketState },
-      waitForSyncConnection: async () => void paperWaits++,
+      waitForSyncConnection: async (/** @type {unknown} */ arg) => void (paperWaits++, assert.equal(arg, 'x')),
       handleToolCall: async () => 'ok',
     });
     g.window.resolveMCPHandlers = Promise.resolve(handlers);
     await g.window.resolveMCPHandlers;
     await new Promise((r) => setImmediate(r));
+    const check = () => handlers.waitForSyncConnection('x');
 
-    await handlers.waitForSyncConnection();
-    assert.equal(paperWaits, 1, 'no frame heard yet: Paper pings');
-    ws.dispatchEvent(new Event('message'));
-    await handlers.waitForSyncConnection();
-    assert.equal(paperWaits, 1, 'fresh frame: no ping');
-    socketState.reloadRequired = true;
-    await handlers.waitForSyncConnection();
-    assert.equal(paperWaits, 2, 'socket needs a reload: Paper decides');
-    socketState.reloadRequired = false;
-    const t = Date.now();
-    Date.now = () => t + 5_000;
-    await handlers.waitForSyncConnection();
-    assert.equal(paperWaits, 3, 'stale frame: Paper pings');
-    Date.now = saved.now;
+    await check();
+    assert.equal(paperWaits, 1, 'no pong yet: Paper pings (with its arguments)');
+    socketState.handlePongReceived(); // Paper's onSocketMessage on a Pong frame
+    await check();
+    assert.equal(paperWaits, 1, 'fresh pong: no ping');
+    for (const [key, bad] of /** @type {[string, unknown][]} */ ([['reloadRequired', true], ['sessionFailure', { kind: 'x' }]])) {
+      const before = socketState[key];
+      socketState[key] = bad;
+      await check();
+      socketState[key] = before;
+    }
+    assert.equal(paperWaits, 3, 'reload or session failure: Paper decides');
+    socketState.socket = {}; // reconnected: the old socket's pong proves nothing
+    await check();
+    assert.equal(paperWaits, 4, 'new socket: Paper pings');
+    socketState.handlePongReceived();
+    mock.timers.tick(1_001);
+    await check();
+    assert.equal(paperWaits, 5, 'stale pong: Paper pings');
 
+    assert.equal(pings, 0, 'no keepalive before any tool call');
     assert.equal(await handlers.handleToolCall('a', 'get_basic_info', {}, {}), 'ok');
-    await new Promise((r) => setTimeout(r, 650));
-    assert.ok(pings >= 1, 'keepalive pings while an agent is active');
+    mock.timers.tick(500);
+    assert.equal(pings, 1, 'keepalive pings while an agent is active');
+    mock.timers.tick(60_000);
+    const after = pings;
+    mock.timers.tick(5_000);
+    assert.equal(pings, after, 'keepalive stops once the agent is idle');
   } finally {
-    Date.now = saved.now;
-    g.WebSocket = saved.WebSocket;
+    mock.timers.reset();
     delete g.resolveMCPHandlers;
     delete g.__fastSyncCheck;
-    if (saved.window === undefined) delete g.window;
+    if (!hadWindow) delete g.window;
   }
 });
 

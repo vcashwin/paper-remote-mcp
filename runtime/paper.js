@@ -237,56 +237,65 @@ export function meterMock() {
 
 /**
  * Paper's tool wrapper pings the file's sync socket before every tool call and waits for the pong (one round trip
- * to Paper's sync machine, ~280 ms; the tool itself takes ~1 ms). The ping matters: Paper's edit queue is
- * fire-and-forget, so a write sent into a silently dead socket is lost. Two changes keep that guarantee without the
- * wait on every call:
- * - Any frame from the server proves the socket alive. When one arrived within FRESH_MS, the call skips the ping.
- *   (Paper's own editor sends a person's edits on proof up to its 15 s ping interval old.)
- * - While an agent is active, a background ping every KEEPALIVE_MS keeps that proof fresh. Frames arrive in order, so
- *   a pong also confirms every edit sent before its ping.
- * A socket that stops answering goes stale within FRESH_MS and calls fall back to Paper's own wait.
+ * to Paper's sync machine, 50-280 ms measured; the tool itself takes ~1 ms). The ping matters: Paper's edit queue is
+ * fire-and-forget (a batch leaves the queue once socket.send() returns), so a write sent into a silently dead socket
+ * is lost. Two changes keep that guarantee without the wait on every call:
+ * - A pong answering our own ping proves both directions. When one arrived within FRESH_MS on the current socket,
+ *   the call skips the ping. (Server pushes don't count: they prove the server reaches us, not that we reach it.)
+ * - While an agent is active, a background ping every KEEPALIVE_MS keeps that proof fresh (2 small frames a second
+ *   to Paper's sync server per active agent, for up to ACTIVE_MS after its last call).
+ * A socket that stops answering goes stale within FRESH_MS, and calls fall back to Paper's own wait. So a write can
+ * still be lost if the socket dies within FRESH_MS + one round trip of it, and the tool reports success either way;
+ * Paper's own guard has the same gap of one round trip, and its editor sends a person's edits on proof up to its
+ * 15 s ping interval old. If Paper renames handlePongReceived or sendPing, no proof is recorded: Paper's wait always.
  * Self-contained: Playwright serialises it into the page; the lite engine runs it after registering happy-dom.
  */
 export function fastSyncCheck() {
-  // ponytail: fixed knobs. Smaller FRESH_MS narrows the window a dying socket can swallow a write in; smaller
-  // KEEPALIVE_MS keeps proof fresh at higher RTTs (keep KEEPALIVE_MS + RTT < FRESH_MS); ACTIVE_MS bounds the pinging.
-  const FRESH_MS = 1500;
+  // ponytail: fixed knobs. Smaller FRESH_MS narrows the window a dying socket can swallow a write in; keep
+  // KEEPALIVE_MS + round trip < FRESH_MS so active agents never wait; ACTIVE_MS bounds the extra pings.
+  const FRESH_MS = 1000;
   const KEEPALIVE_MS = 500;
   const ACTIVE_MS = 60_000;
   const w = /** @type {any} */ (window);
-  const g = /** @type {any} */ (globalThis);
   if (w.__fastSyncCheck) return;
   w.__fastSyncCheck = true;
 
-  /** When each socket last heard from the server. @type {WeakMap<object, number>} */
-  const heard = new WeakMap();
-  const Base = g.WebSocket;
-  class TrackedWebSocket extends Base {
-    /** @param {any[]} args */
-    constructor(...args) {
-      super(...args);
-      this.addEventListener('message', () => heard.set(this, Date.now()));
-    }
-  }
-  w.WebSocket = g.WebSocket = TrackedWebSocket;
-
+  /** When each socket last got a pong. @type {WeakMap<object, number>} */
+  const ponged = new WeakMap();
   let lastCallAt = 0;
+  let warned = false;
   /** @param {any} h Paper's MCP handlers */
   const patch = (h) => {
     if (!h || h.__fastSyncCheck) return;
     h.__fastSyncCheck = true;
-    const socket = () => h.__internalEditorState?.socketState;
+    /** The open file's socket state, with pongs recorded (from the next one on). */
+    const socketState = () => {
+      const s = h.__internalEditorState?.socketState;
+      if (!s || s.__fastSyncCheck) return s;
+      s.__fastSyncCheck = true;
+      const pong = s.handlePongReceived;
+      if (typeof pong !== 'function' || typeof s.sendPing !== 'function') {
+        if (!warned) console.warn('fastSyncCheck: Paper changed its sync socket; every call waits for a ping');
+        warned = true;
+        return s;
+      }
+      s.handlePongReceived = (/** @type {any[]} */ ...args) => {
+        if (s.socket) ponged.set(s.socket, Date.now());
+        return pong.apply(s, args);
+      };
+      return s;
+    };
     const wait = h.waitForSyncConnection;
-    h.waitForSyncConnection = () => {
-      const s = socket();
+    h.waitForSyncConnection = (/** @type {any[]} */ ...args) => {
+      const s = socketState();
       const fresh =
         s?.connected &&
         s.isSynced &&
         !s.reloadRequired &&
         !s.sessionFailure &&
         s.socket &&
-        Date.now() - (heard.get(s.socket) ?? 0) < FRESH_MS;
-      return fresh ? Promise.resolve() : wait();
+        Date.now() - (ponged.get(s.socket) ?? 0) < FRESH_MS;
+      return fresh ? Promise.resolve() : wait(...args);
     };
     const handle = h.handleToolCall;
     h.handleToolCall = (/** @type {any[]} */ ...args) => {
@@ -295,20 +304,19 @@ export function fastSyncCheck() {
     };
     const keepalive = /** @type {any} */ (
       setInterval(() => {
-        if (Date.now() - lastCallAt < ACTIVE_MS) socket()?.sendPing?.();
+        if (Date.now() - lastCallAt < ACTIVE_MS) socketState()?.sendPing?.();
       }, KEEPALIVE_MS)
     );
     keepalive?.unref?.(); // Node (lite): never what keeps the engine alive
   };
   // Paper assigns window.resolveMCPHandlers (a promise of its handlers) once; patch the handlers when it resolves.
+  /** @param {unknown} v */
+  const patchWhenReady = (v) => void Promise.resolve(v).then(patch, () => {});
   let handlers = w.resolveMCPHandlers;
-  Promise.resolve(handlers).then(patch, () => {});
+  patchWhenReady(handlers);
   Object.defineProperty(w, 'resolveMCPHandlers', {
     configurable: true,
     get: () => handlers,
-    set: (v) => {
-      handlers = v;
-      Promise.resolve(v).then(patch, () => {});
-    },
+    set: (v) => patchWhenReady((handlers = v)),
   });
 }

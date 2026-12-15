@@ -78,19 +78,15 @@ with HTTP 401 (`auth`: Paper session missing or expired), 429 (`limit`), 400, 50
 
 ## Per-call latency
 
-Paper's tool wrapper pings the file's sync socket before every tool call and waits for the pong: one round trip to
-Paper's sync machine (50–280 ms measured, depending on the network), while the tool itself takes about 1 ms. The
-ping is there for a reason. Paper's edit queue is fire-and-forget, so a write sent into a silently dead socket is
-lost. Both engines install `fastSyncCheck` (`runtime/paper.js`) to keep that guarantee without the wait:
+Paper's tool wrapper pings the file's sync socket and waits for the pong before every tool call. That's one round
+trip to Paper's sync machine, while the tool itself takes ~1 ms. Both engines install `fastSyncCheck`
+(`runtime/paper.js`, which documents the safety argument). It skips that wait when a pong to our own ping arrived in
+the last second. While an agent is active, it pings in the background so the proof stays fresh. That costs about 2
+small frames a second to Paper's sync server per active agent.
 
-- Any frame from the server proves the socket alive. When one arrived in the last 1.5 s, the call skips the ping.
-  Paper's own editor sends a person's edits on proof up to its 15 s ping interval old.
-- While an agent is active (a call in the last 60 s), a background ping every 500 ms keeps that proof fresh. Frames
-  arrive in order, so each pong also confirms every edit sent before its ping.
-- A socket that stops answering goes stale within 1.5 s, and calls fall back to Paper's own wait.
-
-Measured on lite (median, same network): reads 49 → 6 ms, writes 49 → 1 ms. The first call after a minute idle
-still pays one round trip.
+Measured on one network (round trip ~49 ms that day; 280 ms on another), median per call: lite reads 49 → 6 ms,
+writes 49 → 1 ms; Chromium reads 55 → 2 ms, writes 92 → 26 ms. The first call after a minute idle still pays one
+round trip.
 
 ## Worker ↔ container
 
