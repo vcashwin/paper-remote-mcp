@@ -114,6 +114,8 @@ test("iframes run Paper's sandbox script in their own realm (component instances
   const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
   GlobalRegistrator.register({ url: 'https://app.paper.design/', settings: { enableJavaScriptEvaluation: false } });
   const fetched = /** @type {string[]} */ ([]);
+  const contentWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+  const realFetch = globalThis.fetch;
   globalThis.fetch = /** @type {any} */ (
     async (/** @type {string} */ url) => {
       fetched.push(url);
@@ -148,6 +150,8 @@ test("iframes run Paper's sandbox script in their own realm (component instances
     assert.equal((await load('https://evil.example/realm.js')).event, 'error');
     assert.deepEqual(fetched, ['https://app.paper.design/assets/sandbox-realm-x.js'], 'other origins never fetched');
   } finally {
+    Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', /** @type {PropertyDescriptor} */ (contentWindow));
+    globalThis.fetch = realFetch;
     await GlobalRegistrator.unregister();
   }
 });

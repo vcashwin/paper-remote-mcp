@@ -65,7 +65,8 @@ export const LITE_TOOLS = new Set([
   'export_jsx_component',
   'export_jsx',
   'set_component_link',
-  'write_jsx', // incl. plain elements with text and absolute children (same JSX and screenshot as the browser's)
+  'write_jsx', // builds nodes from evaluated JSX, not write_html's DOM import; plain text + absolute children matched
+  //              the browser's JSX and screenshot
   'write_jsx_component',
   'update_props',
   'reset_overrides',
@@ -486,9 +487,12 @@ function installStubs() {
 // Paper evaluates component code (rendering instances, write_jsx) in a sandbox realm: a hidden iframe whose script
 // sets `$sandboxRealm` (SES lockdown + Compartment). happy-dom loads no iframe pages with JS evaluation off, so the
 // realm never came up and every instance read back empty. Give each iframe a fresh V8 context as its window and run
-// the script there, unmodified and only from Paper's origin. The context is a separate realm, like the iframe is:
-// lockdown freezes its intrinsics, not ours.
+// the script there, unmodified and only from Paper's origin. Lockdown freezes that context's intrinsics, not ours. The
+// context is not an isolation boundary (its document hands it our realm's objects); agent JSX runs inside the SES
+// Compartment, the same boundary it has in the browser, and the child holds no secrets.
+// Needs Node >= 22.8 (vm.constants.DONT_CONTEXTIFY); without it iframes stay as happy-dom has them.
 export function installSandboxFrames() {
+  if (!vm.constants?.DONT_CONTEXTIFY) return;
   const frames = new WeakMap();
   Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
     configurable: true,
@@ -501,7 +505,9 @@ export function installSandboxFrames() {
   });
 }
 
-/** The slice of an iframe window Paper's sandbox loader uses: document.createElement/head.append, listeners. */
+// ponytail: only the slice of an iframe window Paper's sandbox loader uses (document.createElement, head.append,
+// listeners). If Paper's loader starts touching more (location, postMessage), the script fails, the failure is logged
+// at warn, and instances read back empty again: runtime/live-matrix.mjs flags that (get_jsx:instance).
 function sandboxWindow() {
   const w = vm.createContext(vm.constants.DONT_CONTEXTIFY); // plain global: the realm redefines Date, Intl, …
   const head = { append: (/** @type {HTMLScriptElement} */ s) => void runScript(w, s) };
@@ -523,7 +529,9 @@ async function runScript(w, script) {
     new vm.Script(await res.text(), { filename: url.href }).runInContext(w);
     script.dispatchEvent(new Event('load'));
   } catch (err) {
-    console.warn(`lite: sandbox script failed (${/** @type {any} */ (err)?.message ?? err})`);
+    // Paper retries a failed sandbox on its next use; until then instances read back empty, so say so loudly.
+    const text = `sandbox script failed, component instances render empty (${/** @type {any} */ (err)?.message ?? err})`;
+    process.send?.({ log: { level: 'warn', text } });
     script.dispatchEvent(new Event('error'));
   }
 }

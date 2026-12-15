@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Container runtime: runs Paper's own MCP handlers for one Paper account (lightweight DOM first, Chromium only when a tool needs layout).",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.8"
   },
   "scripts": {
     "start": "node server.js",
